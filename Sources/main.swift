@@ -70,6 +70,58 @@ enum T {
     }
 }
 
+// MARK: - 主题:白卡片(v1)/ 液态玻璃
+
+private struct GlassThemeKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var glassTheme: Bool {
+        get { self[GlassThemeKey.self] }
+        set { self[GlassThemeKey.self] = newValue }
+    }
+}
+
+/// 卡片底:v1 = 白卡片 + 柔和阴影;玻璃主题 = 系统液态玻璃
+struct CardBG<S: Shape>: ViewModifier {
+    let shape: S
+    var shadow: (CGFloat, CGFloat, Double) = (16, 6, 0.05)   // radius, y, opacity
+    @Environment(\.glassTheme) private var glass
+    func body(content: Content) -> some View {
+        if glass, #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: shape)
+        } else {
+            content.background(shape.fill(T.surface).shadow(color: .black.opacity(shadow.2), radius: shadow.0, y: shadow.1))
+        }
+    }
+}
+
+/// 玻璃主题的背景:当前方案的颜色化成几团很糊的光斑,慢慢漂,让玻璃有东西可以折射
+struct GlassBackdrop: View {
+    let colors: [Color]
+    var body: some View {
+        GeometryReader { g in
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+                let t = ctx.date.timeIntervalSinceReferenceDate
+                let w = g.size.width, h = g.size.height
+                ZStack {
+                    T.bg
+                    ZStack {
+                        ForEach(Array(colors.prefix(4).enumerated()), id: \.offset) { i, c in
+                            let fi = Double(i)
+                            Circle()
+                                .fill(c.opacity(0.55))
+                                .frame(width: w * 0.45, height: w * 0.45)
+                                .position(x: w * (0.12 + 0.26 * fi + 0.06 * sin(t * 0.13 + fi * 1.7)),
+                                          y: h * (0.4 + 0.3 * sin(fi * 2.1) + 0.08 * cos(t * 0.11 + fi)))
+                        }
+                    }
+                    .blur(radius: 90)
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 1.2), value: colors.count)
+    }
+}
+
 // MARK: - 数据
 
 struct Option: Identifiable, Codable, Equatable {
@@ -377,14 +429,31 @@ struct PillButtonStyle: ButtonStyle {
     var breathing: Bool
     var k: CGFloat = 1
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        PillBody(configuration: configuration, k: k)
+    }
+}
+
+struct PillBody: View {
+    let configuration: ButtonStyle.Configuration
+    let k: CGFloat
+    @Environment(\.glassTheme) private var glass
+    var body: some View {
+        let label = configuration.label
             .font(.system(size: 15 * k, weight: .medium))
             .foregroundStyle(T.accInk)
             .frame(width: 188 * k, height: 54 * k)
-            .background(Capsule().fill(T.acc))
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+        Group {
+            if glass, #available(macOS 26.0, *) {
+                // 墨色染过的玻璃:还是那颗黑胶囊,但边缘透光、按下会流动
+                label.glassEffect(.regular.tint(T.acc).interactive(), in: Capsule())
+                    .background(Capsule().fill(T.acc).padding(1))   // 垫一层实墨色,不让底色透成灰
+            } else {
+                label.background(Capsule().fill(T.acc))
+                    .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
+            }
+        }
+        .scaleEffect(configuration.isPressed ? 0.96 : 1)
+        .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -660,9 +729,9 @@ struct Reel: View {
             ReelInput(motion: motion, rowH: rowH, onInteract: onInteract)
         }
         .frame(height: rowH * 3)
-        .background(RoundedRectangle(cornerRadius: 22).fill(T.surface))
         .clipShape(RoundedRectangle(cornerRadius: 22))
-        .shadow(color: .black.opacity(motion.grabbing ? 0.04 : 0.06), radius: motion.grabbing ? 10 : 18, y: motion.grabbing ? 4 : 8)
+        .modifier(CardBG(shape: RoundedRectangle(cornerRadius: 22),
+                         shadow: motion.grabbing ? (10, 4, 0.04) : (18, 8, 0.06)))
         .scaleEffect(motion.grabbing ? 0.985 : 1)
         .animation(.spring(response: 0.28, dampingFraction: 0.7), value: motion.grabbing)
     }
@@ -685,8 +754,7 @@ struct HeroLogo: View {
                 }
             }
             .padding(.horizontal, 38 * k).frame(height: 92 * k)
-            .background(Capsule().fill(T.surface))
-            .shadow(color: .black.opacity(0.07), radius: 22, y: 10)
+            .modifier(CardBG(shape: Capsule(), shadow: (22, 10, 0.07)))
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.75), value: colors.count)
     }
@@ -774,6 +842,7 @@ struct ContentView: View {
     @FocusState private var focused: UUID?
     @State private var onHome = true
     @State private var k: CGFloat = 1
+    @AppStorage("glassTheme") private var glassTheme = false
     @AppStorage("backStyle") private var backStyle = 0   // 0 = 左上方,1 = 标题旁(对比用,定了就删)   // 界面放大倍数:窗口越大越大,1~1.6
     @State private var previewID: UUID?
     @State private var renamingID: UUID?
@@ -800,13 +869,15 @@ struct ContentView: View {
                 else { panel.transition(.move(edge: .trailing).combined(with: .opacity)) }
             }
             .frame(width: min(330 * k, 440))
-            .clipped()
         }
         .onAppear { k = scale(for: g.size) }
         .onChange(of: g.size) { _, sz in k = scale(for: sz) }
         }
         .frame(minWidth: 760, minHeight: 540)
-        .background(T.bg.ignoresSafeArea())
+        .background {
+            T.bg.ignoresSafeArea()   // 玻璃主题也用素底(彩色光斑背景用户不喜欢,GlassBackdrop 先留着不用)
+        }
+        .environment(\.glassTheme, glassTheme)
         .onAppear {
             swipe.install { NotificationCenter.default.post(name: .goHome, object: nil) }
             withAnimation(.easeInOut(duration: 1.9).repeatForever(autoreverses: true)) { breathe = true }
@@ -924,15 +995,16 @@ struct ContentView: View {
                 }
             }
         }
-        .background(RoundedRectangle(cornerRadius: 20).fill(T.surface).shadow(color: .black.opacity(0.05), radius: 16, y: 6))
         .clipShape(RoundedRectangle(cornerRadius: 20))
+        .modifier(CardBG(shape: RoundedRectangle(cornerRadius: 20)))
         .padding(.vertical, 16).padding(.trailing, 16)
     }
 
     var rows: some View {
         VStack(spacing: 0) {
             ForEach($store.options) { $o in
-                OptionRow(option: $o, kp: kp, pct: store.percent(o), focus: $focused,
+                OptionRow(option: $o, kp: kp, pct: store.percent(o),
+                          othersTotal: store.total - (o.valid ? o.weight : 0), focus: $focused,
                           onCycleColor: { withAnimation(.easeOut(duration: 0.2)) { store.cycleColor(o.id) } },
                           onWeightEdit: { store.markCustom() }) {
                     withAnimation(.easeOut(duration: 0.2)) { store.options.removeAll { $0.id == o.id } }
@@ -1034,9 +1106,9 @@ struct ContentView: View {
             }
             .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 22)
         }
-        .background(RoundedRectangle(cornerRadius: 20).fill(T.surface).shadow(color: .black.opacity(0.05), radius: 16, y: 6))
         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(T.acc.opacity(dropTarget ? 0.35 : 0), lineWidth: 2))
         .clipShape(RoundedRectangle(cornerRadius: 20))
+        .modifier(CardBG(shape: RoundedRectangle(cornerRadius: 20)))
         .padding(.vertical, 16).padding(.trailing, 16)
         // 把 .json 文件拖进来 = 导入成新方案
         .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
@@ -1299,57 +1371,83 @@ struct OptionRow: View {
     @Binding var option: Option
     var kp: CGFloat = 1
     let pct: Double
+    var othersTotal: Double = 0          // 其他选项的权重合计,拖动时用来反算
     var focus: FocusState<UUID?>.Binding
     let onCycleColor: () -> Void
     var onWeightEdit: () -> Void = {}
     let onDelete: () -> Void
-    @State private var hover = false
+    @State private var rowHover = false
+    @State private var xHover = false
+    @State private var nameHover = false
+    @State private var barHover = false
+    @State private var dragging = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 10) {
-                Circle().fill(option.color).frame(width: 10 * kp, height: 10 * kp)
-                    .onTapGesture(perform: onCycleColor)
-                    .help("点一下换颜色")
+        HStack(alignment: .top, spacing: 10 * kp) {
+            Circle().fill(option.color).frame(width: 10 * kp, height: 10 * kp)
+                .padding(.top, 8 * kp)                      // 和名字那一行居中对齐
+                .onTapGesture(perform: onCycleColor)
+                .help("点一下换颜色")
+            VStack(alignment: .leading, spacing: 6 * kp) {
+                // 名字:平时就是一行字,鼠标移上去或正在改时才有浅底
                 TextField("写个选项", text: $option.name)
                     .focused(focus, equals: option.id)
-                    .textFieldStyle(.plain).font(.system(size: 14 * kp))
+                    .textFieldStyle(.plain).font(.system(size: 14.5 * kp, weight: .medium))
                     .foregroundStyle(T.t1)
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(T.field))
-                TextField("0", value: Binding(
-                    get: { option.weight },
-                    set: { if $0 != option.weight { option.weight = $0; onWeightEdit() } }), format: .number)
-                    .textFieldStyle(.plain).font(.system(size: 14 * kp).monospacedDigit())
-                    .multilineTextAlignment(.trailing)
-                    .foregroundStyle(T.t1)
-                    .frame(width: 46 * kp)
-                    .help("概率权重,按比例换算;填 0 暂不参与")
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(T.field))
-                Button(action: onDelete) {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(hover ? T.danger : T.t4)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).help("删除").onHover { hover = $0 }
-            }
-            HStack(spacing: 8) {
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 7)
+                        .fill(nameHover || focus.wrappedValue == option.id ? T.field : .clear))
+                    .padding(.horizontal, -7)
+                    .onHover { nameHover = $0 }
+                // 比例条 = 滑杆:按住左右拖,拖到哪儿概率就是多少
                 GeometryReader { g in
+                    let thick: CGFloat = (barHover || dragging) ? 7 : 3
                     ZStack(alignment: .leading) {
-                        Capsule().fill(T.hair)
-                        Capsule().fill(option.color.opacity(0.85))
-                            .frame(width: max(pct > 0 ? 3 : 0, g.size.width * pct / 100))
+                        Capsule().fill(T.hair).frame(height: thick)
+                        Capsule().fill(option.color.opacity(0.9))
+                            .frame(width: max(pct > 0 ? thick : 0, g.size.width * pct / 100), height: thick)
                     }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            dragging = true
+                            let f = min(0.95, max(0, v.location.x / max(g.size.width, 1)))
+                            var w = othersTotal > 0 ? f * othersTotal / (1 - f) : (f > 0 ? 10 : 0)
+                            w = (w * 10).rounded() / 10
+                            if w != option.weight { option.weight = w; onWeightEdit() }
+                        }
+                        .onEnded { _ in dragging = false })
+                    .onHover { barHover = $0 }
+                    .animation(.spring(response: 0.25, dampingFraction: 0.8), value: thick)
                 }
-                .frame(height: 3)
-                Text(fmtPct(pct)).font(.system(size: 11).monospacedDigit()).foregroundStyle(T.t3)
-                    .frame(width: 44, alignment: .trailing)
+                .frame(height: 14)
+                .help("左右拖动调整概率")
             }
-            .padding(.leading, 20).padding(.trailing, 30)
-            .animation(.easeOut(duration: 0.25), value: pct)
+            // 右边只留百分比,作为这一行的「答案」
+            Text(fmtPct(pct))
+                .font(.system(size: 14 * kp, weight: .medium).monospacedDigit())
+                .foregroundStyle(dragging ? T.t1 : T.t2)
+                .frame(width: 50 * kp, alignment: .trailing)
+                .padding(.top, 4 * kp)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.2), value: pct)
+            // × 平时隐藏,鼠标移到这一行才出现
+            Button(action: onDelete) {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(xHover ? T.danger : T.t3)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .padding(.top, 4 * kp)
+            .buttonStyle(.plain).focusEffectDisabled().help("删除")
+            .onHover { xHover = $0 }
+            .opacity(rowHover ? 1 : 0)
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .onHover { rowHover = $0 }
+        .animation(.easeOut(duration: 0.15), value: rowHover)
     }
 }
 
@@ -1376,6 +1474,11 @@ struct LotteryApp: App {
                     d.set(d.integer(forKey: "backStyle") == 0 ? 1 : 0, forKey: "backStyle")
                 }
                 .keyboardShortcut("l", modifiers: .command)
+                Button("液态玻璃 开/关") {
+                    let d = UserDefaults.standard
+                    d.set(!d.bool(forKey: "glassTheme"), forKey: "glassTheme")
+                }
+                .keyboardShortcut("g", modifiers: .command)
             }
             CommandGroup(after: .newItem) {
                 Button("导入 JSON…") { NotificationCenter.default.post(name: .importJSON, object: nil) }
