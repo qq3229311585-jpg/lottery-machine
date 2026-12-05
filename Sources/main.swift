@@ -131,6 +131,7 @@ struct Option: Identifiable, Codable, Equatable {
     var colorIndex: Int
     var price: String? = nil      // 价格原样存字符串:10 / 12-13 / 9.7 都行,空 = 不显示
     var category: String? = nil   // 分类,暂时只存不显示(留给以后的首页)
+    var initial: Double? = nil    // 奖池模式:一开始放了几个(weight = 还剩几个)
     var color: Color { T.color(colorIndex) }
     var priceText: String? {
         guard let p = price?.trimmingCharacters(in: .whitespaces), !p.isEmpty else { return nil }
@@ -143,6 +144,7 @@ struct Plan: Identifiable, Codable, Equatable {
     var id = UUID()
     var name: String
     var options: [Option]
+    var kind: String? = nil                    // nil = 概率;"pool" = 奖池(抽一次少一个)
     var weightMode: String? = nil              // equal / random / custom;没有就按数字推断
     var customWeights: [String: Double]? = nil // 自定义时手填的那套数字,切走再切回来能恢复
     var colors: [Color] { options.filter(\.valid).map(\.color) }
@@ -209,8 +211,9 @@ final class Store: ObservableObject {
     }
 
     @discardableResult
-    func newPlan() -> UUID {
-        let p = Plan(name: "新方案", options: [])
+    func newPlan(name: String = "新方案", pool: Bool = false) -> UUID {
+        var p = Plan(name: name, options: [])
+        if pool { p.kind = "pool" }
         plans.append(p)
         return p.id
     }
@@ -291,6 +294,22 @@ final class Store: ObservableObject {
         return o.weight / total * 100
     }
 
+    // —— 奖池 ——
+    var isPool: Bool { current?.kind == "pool" }
+    /// 转轴上显示的:概率模式只显示能抽的;奖池模式抽完的也留着(变淡),转轴不会因为少了一项而跳
+    var reelItems: [Option] {
+        isPool ? options.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty } : valid
+    }
+    var poolLeft: Int { Int(valid.reduce(0) { $0 + $1.weight }) }
+    func consume(_ id: UUID) {
+        guard isPool, let i = options.firstIndex(where: { $0.id == id }) else { return }
+        options[i].weight = max(0, options[i].weight - 1)
+    }
+    func refill() {
+        guard isPool else { return }
+        options = options.map { var o = $0; o.weight = o.initial ?? o.weight; return o }
+    }
+
     func draw() -> Option? {
         let v = valid
         guard !v.isEmpty else { return nil }
@@ -306,7 +325,8 @@ final class Store: ObservableObject {
     func add() -> UUID {
         let used = Set(options.map(\.colorIndex))
         let ci = (0...).first { !used.contains($0) }!
-        let o = Option(name: "", weight: 10, colorIndex: ci)
+        let o = isPool ? Option(name: "", weight: 1, colorIndex: ci, initial: 1)
+                       : Option(name: "", weight: 10, colorIndex: ci)
         options.append(o)
         return o.id
     }
@@ -712,6 +732,7 @@ struct Reel: View {
                             }
                         }
                         .padding(.horizontal, 24)
+                        .opacity(o.weight > 0 ? 1 : 0.28)          // 奖池里抽完的那项
                         .frame(maxWidth: .infinity).frame(height: rowH)
                         .scaleEffect(1 - min(abs(d), 2) * 0.07)   // 离中间越远越小,有点滚筒的感觉
                         .offset(y: CGFloat(d) * rowH)
@@ -849,6 +870,7 @@ struct ContentView: View {
     @State private var draft = ""
     @FocusState private var renameFocus: UUID?
     @State private var dropTarget = false
+    @State private var showNew = false
     @State private var swipe = SwipeBack()
 
     var winnerColor: Color? {
@@ -874,6 +896,12 @@ struct ContentView: View {
         .onChange(of: g.size) { _, sz in k = scale(for: sz) }
         }
         .frame(minWidth: 760, minHeight: 540)
+        // 点空白处:让输入框交出光标
+        .background(Color.clear.contentShape(Rectangle()).onTapGesture {
+            focused = nil
+            renameFocus = nil
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        })
         .background {
             T.bg.ignoresSafeArea()   // 玻璃主题也用素底(彩色光斑背景用户不喜欢,GlassBackdrop 先留着不用)
         }
@@ -884,6 +912,14 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .rewind)) { _ in if !onHome { rewind() } }
         .onReceive(NotificationCenter.default.publisher(for: .goHome)) { _ in goHome() }
+        .sheet(isPresented: $showNew) {
+            NewPlanSheet { name, pool in
+                showNew = false
+                var id: UUID?
+                withAnimation(.easeOut(duration: 0.2)) { id = store.newPlan(name: name, pool: pool) }
+                if let id { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { openPlan(id) } }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .importJSON)) { _ in pickJSON() }
         .onChange(of: store.options) { _, _ in
             // 改了选项后,中间那格如果已经不是抽中的那项,就收起结果
@@ -895,7 +931,7 @@ struct ContentView: View {
     var stage: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 40)
-            Reel(items: store.valid, motion: motion, highlight: winnerColor, ripple: ripple,
+            Reel(items: store.reelItems, motion: motion, highlight: winnerColor, ripple: ripple,
                  showPrice: winnerColor != nil, k: k) {
                 if case .done = phase { withAnimation(.easeOut(duration: 0.2)) { phase = .idle } }
             }
@@ -932,7 +968,9 @@ struct ContentView: View {
     @ViewBuilder var status: some View {
         switch phase {
         case .idle:
-            if store.valid.isEmpty {
+            if store.isPool && !store.reelItems.isEmpty && store.valid.isEmpty {
+                Text("奖池抽完了 · ⌘R 全部放回去").font(.system(size: 13)).foregroundStyle(T.t3)
+            } else if store.valid.isEmpty {
                 Text("先在右边写几个选项").font(.system(size: 13)).foregroundStyle(T.t3)
             }
         case .spinning:
@@ -974,8 +1012,10 @@ struct ContentView: View {
                     Text(store.current?.name ?? "选项").font(.system(size: 17 * kp, weight: .semibold)).lineLimit(1)
                 }
                 Spacer()
-                ModeButton(mode: store.mode, kp: kp) { m in
-                    withAnimation(.easeOut(duration: 0.3)) { store.setMode(m) }
+                if !store.isPool {
+                    ModeButton(mode: store.mode, kp: kp) { m in
+                        withAnimation(.easeOut(duration: 0.3)) { store.setMode(m) }
+                    }
                 }
             }
             .padding(.leading, 18).padding(.trailing, 14).padding(.top, 22).padding(.bottom, 10)
@@ -1003,7 +1043,7 @@ struct ContentView: View {
     var rows: some View {
         VStack(spacing: 0) {
             ForEach($store.options) { $o in
-                OptionRow(option: $o, kp: kp, pct: store.percent(o),
+                OptionRow(option: $o, kp: kp, pct: store.percent(o), pool: store.isPool,
                           othersTotal: store.total - (o.valid ? o.weight : 0), focus: $focused,
                           onCycleColor: { withAnimation(.easeOut(duration: 0.2)) { store.cycleColor(o.id) } },
                           onWeightEdit: { store.markCustom() }) {
@@ -1099,11 +1139,7 @@ struct ContentView: View {
                 .init(color: .black, location: 0), .init(color: .black, location: 0.92),
                 .init(color: .black.opacity(0), location: 1),
             ], startPoint: .top, endPoint: .bottom))
-            AddRow(title: "新方案") {
-                var id: UUID?
-                withAnimation(.easeOut(duration: 0.2)) { id = store.newPlan() }
-                if let id, let p = store.plan(id) { startRename(p) }
-            }
+            AddRow(title: "新方案") { showNew = true }
             .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 22)
         }
         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(T.acc.opacity(dropTarget ? 0.35 : 0), lineWidth: 2))
@@ -1179,21 +1215,21 @@ struct ContentView: View {
     // MARK: 动作
 
     var centerItem: Option? {
-        let v = store.valid
+        let v = store.reelItems
         return v.isEmpty ? nil : v[wrap(Int(motion.pos.rounded()), v.count)]
     }
 
     /// ⌘R:沿着转过的路倒转回起点,历史记录从最新的开始一个个收回
     func rewind() {
         guard phase != .spinning, phase != .rewinding, !motion.isSpinning else { return }
-        guard !store.history.isEmpty || motion.pos != 0 else { return }
+        guard !store.history.isEmpty || motion.pos != 0 || store.isPool else { return }
         let dist = abs(motion.pos)
         let dur = min(2.6, max(1.0, 0.8 + dist * 0.03))
         let n = store.history.count
         ripple = false
         withAnimation(.easeOut(duration: 0.2)) { phase = .rewinding }
         motion.spin(to: 0, duration: dur, inOut: true) {
-            withAnimation(.easeOut(duration: 0.25)) { phase = .idle; store.history.removeAll() }
+            withAnimation(.easeOut(duration: 0.25)) { phase = .idle; store.history.removeAll(); store.refill() }
         }
         for i in 0..<n {
             DispatchQueue.main.asyncAfter(deadline: .now() + dur * Double(i + 1) / Double(n + 1)) {
@@ -1204,7 +1240,7 @@ struct ContentView: View {
 
     func spin() {
         guard phase != .spinning, phase != .rewinding, !motion.isSpinning, let winner = store.draw() else { return }
-        let v = store.valid
+        let v = store.reelItems
         guard let wi = v.firstIndex(where: { $0.id == winner.id }) else { return }
         // 至少转 28 行,再补到正好停在抽中的那项上
         var target = motion.pos.rounded() + 28
@@ -1215,6 +1251,7 @@ struct ContentView: View {
                 phase = .done(winner)
                 ripple = false
                 store.history.insert(winner, at: 0)
+                store.consume(winner.id)          // 奖池:抽中的少一个
             }
             NSSound(named: "Pop")?.play()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -1322,6 +1359,79 @@ struct ModeItem: View {
     }
 }
 
+struct NewPlanSheet: View {
+    let onCreate: (String, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var pool = false
+    @FocusState private var nameFocus: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("新方案").font(.system(size: 18, weight: .semibold))
+            TextField("起个名字,比如「今天吃什么」", text: $name)
+                .textFieldStyle(.plain).font(.system(size: 16, weight: .medium))
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 12).fill(T.field))
+                .focused($nameFocus)
+            HStack(spacing: 12) {
+                KindCard(icon: "infinity", title: "概率", desc: "每次都可能抽到任意一项,可以一直抽", selected: !pool) { pool = false }
+                KindCard(icon: "shippingbox", title: "奖池", desc: "抽一次少一个,抽完为止", selected: pool) { pool = true }
+            }
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.plain).font(.system(size: 14, weight: .medium)).foregroundStyle(T.t2)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .keyboardShortcut(.cancelAction)
+                Button {
+                    let n = name.trimmingCharacters(in: .whitespaces)
+                    onCreate(n.isEmpty ? "新方案" : n, pool)
+                } label: {
+                    Text("创建").font(.system(size: 14, weight: .medium)).foregroundStyle(T.accInk)
+                        .padding(.horizontal, 22).padding(.vertical, 9)
+                        .background(Capsule().fill(T.acc))
+                }
+                .buttonStyle(.plain).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 440)
+        .background(T.surface)
+        .onAppear { nameFocus = true }
+    }
+}
+
+struct KindCard: View {
+    let icon: String
+    let title: String
+    let desc: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: icon).font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(selected ? T.t1 : T.t2)
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(T.t1)
+                Text(desc).font(.system(size: 12)).foregroundStyle(T.t2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(selected ? T.hair : (hover ? T.field : .clear)))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(selected ? T.acc : T.hair, lineWidth: selected ? 1.5 : 1))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain).focusEffectDisabled()
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.15), value: selected)
+    }
+}
+
 struct HeaderTextButton: View {
     let title: String
     let icon: String
@@ -1371,6 +1481,7 @@ struct OptionRow: View {
     @Binding var option: Option
     var kp: CGFloat = 1
     let pct: Double
+    var pool: Bool = false
     var othersTotal: Double = 0          // 其他选项的权重合计,拖动时用来反算
     var focus: FocusState<UUID?>.Binding
     let onCycleColor: () -> Void
@@ -1381,6 +1492,19 @@ struct OptionRow: View {
     @State private var nameHover = false
     @State private var barHover = false
     @State private var dragging = false
+    @State private var lastTick = -1
+    static let poolMax = 20.0            // 奖池拨轮的量程:0~20 个
+
+    /// 条的填充比例
+    var fill: Double {
+        if pool {
+            if dragging { return option.weight / OptionRow.poolMax }
+            let ini = option.initial ?? option.weight
+            return ini > 0 ? option.weight / ini : 0
+        }
+        return pct / 100
+    }
+    var readout: String { pool ? "剩 \(Int(option.weight))" : fmtPct(pct) }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10 * kp) {
@@ -1388,10 +1512,11 @@ struct OptionRow: View {
                 .padding(.top, 8 * kp)                      // 和名字那一行居中对齐
                 .onTapGesture(perform: onCycleColor)
                 .help("点一下换颜色")
-            VStack(alignment: .leading, spacing: 6 * kp) {
+            VStack(alignment: .leading, spacing: 4 * kp) {
                 // 名字:平时就是一行字,鼠标移上去或正在改时才有浅底
                 TextField("写个选项", text: $option.name)
                     .focused(focus, equals: option.id)
+                    .onSubmit { endEditing() }          // 回车 = 写完了,光标离开,不留全选高亮
                     .textFieldStyle(.plain).font(.system(size: 14.5 * kp, weight: .medium))
                     .foregroundStyle(T.t1)
                     .padding(.horizontal, 7).padding(.vertical, 4)
@@ -1399,39 +1524,16 @@ struct OptionRow: View {
                         .fill(nameHover || focus.wrappedValue == option.id ? T.field : .clear))
                     .padding(.horizontal, -7)
                     .onHover { nameHover = $0 }
-                // 比例条 = 滑杆:按住左右拖,拖到哪儿概率就是多少
-                GeometryReader { g in
-                    let thick: CGFloat = (barHover || dragging) ? 7 : 3
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(T.hair).frame(height: thick)
-                        Capsule().fill(option.color.opacity(0.9))
-                            .frame(width: max(pct > 0 ? thick : 0, g.size.width * pct / 100), height: thick)
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { v in
-                            dragging = true
-                            let f = min(0.95, max(0, v.location.x / max(g.size.width, 1)))
-                            var w = othersTotal > 0 ? f * othersTotal / (1 - f) : (f > 0 ? 10 : 0)
-                            w = (w * 10).rounded() / 10
-                            if w != option.weight { option.weight = w; onWeightEdit() }
-                        }
-                        .onEnded { _ in dragging = false })
-                    .onHover { barHover = $0 }
-                    .animation(.spring(response: 0.25, dampingFraction: 0.8), value: thick)
-                }
-                .frame(height: 14)
-                .help("左右拖动调整概率")
+                dial
             }
-            // 右边只留百分比,作为这一行的「答案」
-            Text(fmtPct(pct))
+            // 右边只留一个读数,作为这一行的「答案」
+            Text(readout)
                 .font(.system(size: 14 * kp, weight: .medium).monospacedDigit())
                 .foregroundStyle(dragging ? T.t1 : T.t2)
                 .frame(width: 50 * kp, alignment: .trailing)
                 .padding(.top, 4 * kp)
                 .contentTransition(.numericText())
-                .animation(.easeOut(duration: 0.2), value: pct)
+                .animation(.easeOut(duration: 0.15), value: readout)
             // × 平时隐藏,鼠标移到这一行才出现
             Button(action: onDelete) {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
@@ -1444,10 +1546,79 @@ struct OptionRow: View {
             .onHover { xHover = $0 }
             .opacity(rowHover ? 1 : 0)
         }
-        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 9)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 8)
         .contentShape(Rectangle())
         .onHover { rowHover = $0 }
         .animation(.easeOut(duration: 0.15), value: rowHover)
+    }
+
+    /// 拨轮:鼠标移上去浮出刻度(疏朗的 20 格,每 5 格一根长的),拖动一格一格吸附,跨刻度重震
+    var dial: some View {
+        GeometryReader { g in
+            let active = barHover || dragging
+            let thick: CGFloat = active ? 6 : 3
+            let w = g.size.width
+            ZStack(alignment: .leading) {
+                Canvas { ctx, size in
+                    for i in 0...20 {
+                        let x = size.width * CGFloat(i) / 20
+                        let major = i % 5 == 0
+                        let h: CGFloat = major ? 14 : 8
+                        let r = CGRect(x: x - 0.75, y: (size.height - h) / 2, width: 1.5, height: h)
+                        ctx.fill(Path(roundedRect: r, cornerRadius: 0.75), with: .color(major ? T.t3 : T.t4))
+                    }
+                }
+                .opacity(active ? 1 : 0)
+                Capsule().fill(T.hair).frame(height: thick)
+                Capsule().fill(option.color.opacity(0.9))
+                    .frame(width: max(fill > 0 ? thick : 0, w * fill), height: thick)
+                // 指针:拖的时候在填充末端立一根竖线,像拨轮中间那根
+                if dragging {
+                    Capsule().fill(option.color)
+                        .frame(width: 3, height: 18)
+                        .offset(x: max(0, w * fill - 1.5))
+                        .transition(.opacity)
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    dragging = true
+                    let f = min(1, max(0, v.location.x / max(w, 1)))
+                    if pool {
+                        let n = (f * OptionRow.poolMax).rounded()
+                        if Int(n) != lastTick { lastTick = Int(n); thump() }
+                        if n != option.weight || option.initial != n {
+                            option.weight = n; option.initial = n; onWeightEdit()
+                        }
+                    } else {
+                        let p = min(95, (f * 100).rounded())          // 1% 一格
+                        let tick = Int(p) / 5                           // 每 5% 一根刻度
+                        if tick != lastTick { if lastTick >= 0 { thump() }; lastTick = tick }
+                        let ff = p / 100
+                        var nw = othersTotal > 0 ? ff * othersTotal / (1 - ff) : (ff > 0 ? 10 : 0)
+                        nw = (nw * 100).rounded() / 100
+                        if nw != option.weight { option.weight = nw; onWeightEdit() }
+                    }
+                }
+                .onEnded { _ in dragging = false; lastTick = -1 })
+            .onHover { barHover = $0 }
+            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: active)
+            .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.85), value: fill)
+        }
+        .frame(height: 20)
+        .help(pool ? "左右拖动设置放几个" : "左右拖动调整概率")
+    }
+
+    func endEditing() {
+        focus.wrappedValue = nil
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+
+    /// Mac 触控板最重的那一档
+    func thump() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
     }
 }
 
