@@ -132,6 +132,7 @@ struct Option: Identifiable, Codable, Equatable {
     var price: String? = nil      // 价格原样存字符串:10 / 12-13 / 9.7 都行,空 = 不显示
     var category: String? = nil   // 分类,暂时只存不显示(留给以后的首页)
     var initial: Double? = nil    // 奖池模式:一开始放了几个(weight = 还剩几个)
+    var pinned: Bool? = nil       // 用拨轮拨过 = 钉住,别的怎么拨它都不动
     var color: Color { T.color(colorIndex) }
     var priceText: String? {
         guard let p = price?.trimmingCharacters(in: .whitespaces), !p.isEmpty else { return nil }
@@ -368,6 +369,65 @@ final class Store: ObservableObject {
         return w.count <= 1 ? .equal : .custom
     }
 
+    // —— 拨过就钉住 ——
+    private func named(_ p: Plan) -> [Int] {
+        p.options.indices.filter { !p.options[$0].name.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+    /// 没钉住的选项平分剩下的百分比(按它们原来的比例分)
+    private func shareRest(_ p: inout Plan) {
+        let ids = named(p)
+        let free = ids.filter { p.options[$0].pinned != true }
+        guard !free.isEmpty, ids.contains(where: { p.options[$0].pinned == true }) else { return }
+        let pinnedSum = ids.filter { p.options[$0].pinned == true }.reduce(0) { $0 + p.options[$1].weight }
+        let rest = max(0, 100 - pinnedSum)
+        let cur = free.reduce(0) { $0 + max(0, p.options[$1].weight) }
+        for j in free {
+            let w = cur > 0 ? rest * max(0, p.options[j].weight) / cur : rest / Double(free.count)
+            p.options[j].weight = (w * 100).rounded() / 100
+        }
+    }
+    /// 拨轮拨到 n%:钉住这一项,其余没钉的自动补齐到 100%
+    func setPercent(_ id: UUID, _ n: Double) {
+        guard let i = plans.firstIndex(where: { $0.id == currentID }) else { return }
+        var p = plans[i]
+        let ids = named(p)
+        // 第一次钉:先把所有数字换算成百分比(合计 100),之后数字就是百分比本身
+        if !p.options.contains(where: { $0.pinned == true }) {
+            let tot = ids.reduce(0) { $0 + max(0, p.options[$1].weight) }
+            if tot > 0 { for j in ids { p.options[j].weight = (p.options[j].weight / tot * 10000).rounded() / 100 } }
+        }
+        guard let k = p.options.firstIndex(where: { $0.id == id }) else { return }
+        p.options[k].weight = n
+        for j in ids where p.options[j].pinned == nil { p.options[j].pinned = false }
+        p.options[k].pinned = true
+        shareRest(&p)
+        p.weightMode = WeightMode.custom.rawValue
+        p.customWeights = Dictionary(uniqueKeysWithValues: p.options.map { ($0.id.uuidString, $0.weight) })
+        plans[i] = p
+    }
+    /// 选项增删后,没钉的重新补齐
+    func reshareAfterAdd(_ id: UUID) {
+        guard let i = plans.firstIndex(where: { $0.id == currentID }),
+              plans[i].options.contains(where: { $0.pinned == true }),
+              let k = plans[i].options.firstIndex(where: { $0.id == id }) else { return }
+        plans[i].options[k].pinned = false
+    }
+    func reshare() {
+        guard let i = plans.firstIndex(where: { $0.id == currentID }) else { return }
+        var p = plans[i]; shareRest(&p); plans[i] = p
+    }
+    /// 别的已钉住的加起来多少(拨轮上限 = 100 - 这个数)
+    func pinnedOthers(_ id: UUID) -> Double {
+        valid.filter { $0.pinned == true && $0.id != id }.reduce(0) { $0 + $1.weight }
+    }
+    /// 全都钉住了但合计不是 100:返回合计,用来在标题旁提醒
+    var pinnedTotalWarning: Double? {
+        let n = options.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !isPool, !n.isEmpty, n.allSatisfy({ $0.pinned == true }) else { return nil }
+        let t = n.reduce(0) { $0 + $1.weight }
+        return abs(t - 100) < 0.5 ? nil : t
+    }
+
     func setMode(_ m: WeightMode) {
         guard let i = plans.firstIndex(where: { $0.id == currentID }) else { return }
         var p = plans[i]
@@ -375,6 +435,7 @@ final class Store: ObservableObject {
         if mode == .custom, p.customWeights == nil {
             p.customWeights = Dictionary(uniqueKeysWithValues: p.options.map { ($0.id.uuidString, $0.weight) })
         }
+        if m != .custom { for j in p.options.indices { p.options[j].pinned = nil } }
         switch m {
         case .equal:
             for j in p.options.indices { p.options[j].weight = 10 }
@@ -760,8 +821,8 @@ struct Reel: View {
             ReelInput(motion: motion, rowH: rowH, onInteract: onInteract)
         }
         .frame(height: rowH * 3)
-        .clipShape(RoundedRectangle(cornerRadius: 22))
-        .modifier(CardBG(shape: RoundedRectangle(cornerRadius: 22),
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .modifier(CardBG(shape: RoundedRectangle(cornerRadius: 20),
                          shadow: motion.grabbing ? (10, 4, 0.04) : (18, 8, 0.06)))
         .scaleEffect(motion.grabbing ? 0.985 : 1)
         .animation(.spring(response: 0.28, dampingFraction: 0.7), value: motion.grabbing)
@@ -818,7 +879,7 @@ struct PlanRow: View {
                         .focused(renameFocus, equals: plan.id)
                         .onSubmit(onCommit)
                         .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(T.field))
+                        .background(RoundedRectangle(cornerRadius: 8).fill(T.field))
                         .padding(.horizontal, -8)
                 } else {
                     Text(plan.name).font(.system(size: 15 * kp, weight: .medium)).foregroundStyle(T.t1).lineLimit(1)
@@ -828,8 +889,8 @@ struct PlanRow: View {
                 .foregroundStyle(hover ? T.t2 : T.t4)
         }
         .padding(.horizontal, 14).padding(.vertical, 13)
-        .background(RoundedRectangle(cornerRadius: 12).fill(hover ? T.hair : .clear))
-        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .background(RoundedRectangle(cornerRadius: 14).fill(hover ? T.hair : .clear))
+        .contentShape(RoundedRectangle(cornerRadius: 14))
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)
     }
@@ -874,7 +935,6 @@ struct ContentView: View {
     @State private var onHome = true
     @State private var k: CGFloat = 1
     @AppStorage("glassTheme") private var glassTheme = false
-    @AppStorage("backStyle") private var backStyle = 0   // 0 = 左上方,1 = 标题旁(对比用,定了就删)   // 界面放大倍数:窗口越大越大,1~1.6
     @State private var previewID: UUID?
     @State private var renamingID: UUID?
     @State private var draft = ""
@@ -965,11 +1025,9 @@ struct ContentView: View {
         .padding(.horizontal, 34)
         .frame(maxWidth: 432 * k + 68)
         .overlay(alignment: .topLeading) {
-            // 方案 A:左边对齐转轴卡片,上沿对齐右边卡片
-            if backStyle == 0 {
-                GlassBack(size: 32 * min(k, 1.25), action: goHome)
-                    .padding(.leading, 34).padding(.top, 16)
-            }
+            // 返回键:左边对齐转轴卡片,上沿对齐右边卡片(方案 B 存在 git 标签 back-button-B)
+            GlassBack(size: 32 * min(k, 1.25), action: goHome)
+                .padding(.leading, 34).padding(.top, 16)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 10)
@@ -1018,10 +1076,18 @@ struct ContentView: View {
             // 标题栏:「平均分配」作用于整张列表,放在右上角,不管选项多少都在原位
             HStack(alignment: .firstTextBaseline) {
                 HStack(spacing: 10) {
-                    if backStyle == 1 { GlassBack(size: 28, action: goHome) }
                     Text(store.current?.name ?? "选项").font(.system(size: 17 * kp, weight: .semibold)).lineLimit(1)
                 }
                 Spacer()
+                if let t = store.pinnedTotalWarning {
+                    Text("合计 \(fmtPct(t))")
+                        .font(.system(size: 12 * kp, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Color(nsColor: NSColor(hex: 0xb9752f)))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Color(nsColor: NSColor(hex: 0xb9752f)).opacity(0.12)))
+                        .help("每一项都是你拨的,加起来不是 100%;抽奖时按它们的比例换算")
+                        .transition(.opacity)
+                }
                 if !store.isPool {
                     ModeButton(mode: store.mode, kp: kp) { m in
                         withAnimation(.easeOut(duration: 0.3)) { store.setMode(m) }
@@ -1054,10 +1120,12 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ForEach($store.options) { $o in
                 OptionRow(option: $o, kp: kp, pct: store.percent(o), pool: store.isPool,
+                          cap: 100 - store.pinnedOthers(o.id),
+                          onDial: { n in withAnimation(.easeOut(duration: 0.15)) { store.setPercent(o.id, n) } },
                           othersTotal: store.total - (o.valid ? o.weight : 0), focus: $focused,
                           onCycleColor: { withAnimation(.easeOut(duration: 0.2)) { store.cycleColor(o.id) } },
                           onWeightEdit: { store.markCustom() }) {
-                    withAnimation(.easeOut(duration: 0.2)) { store.options.removeAll { $0.id == o.id } }
+                    withAnimation(.easeOut(duration: 0.2)) { store.options.removeAll { $0.id == o.id }; store.reshare() }
                 }
                 .id(o.id)
                 Divider().overlay(T.hair).padding(.leading, 36).padding(.trailing, 12)
@@ -1069,7 +1137,7 @@ struct ContentView: View {
     func addRow(proxy: ScrollViewProxy?) -> some View {
         AddRow {
             var newID: UUID?
-            withAnimation(.easeOut(duration: 0.2)) { newID = store.add() }
+            withAnimation(.easeOut(duration: 0.2)) { newID = store.add(); if let id = newID { store.reshareAfterAdd(id); store.reshare() } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 if let id = newID { withAnimation(.easeOut(duration: 0.25)) { proxy?.scrollTo(id, anchor: .bottom) } }
                 focused = newID
@@ -1385,7 +1453,7 @@ struct NewPlanSheet: View {
             TextField("起个名字,比如「今天吃什么」", text: $name)
                 .textFieldStyle(.plain).font(.system(size: 16, weight: .medium))
                 .padding(.horizontal, 14).padding(.vertical, 12)
-                .background(RoundedRectangle(cornerRadius: 12).fill(T.field))
+                .background(RoundedRectangle(cornerRadius: 14).fill(T.field))
                 .focused($nameFocus)
             HStack(spacing: 12) {
                 KindCard(icon: "infinity", title: "概率", desc: "每次都可能抽到任意一项,可以一直抽", selected: !pool) { pool = false }
@@ -1434,7 +1502,7 @@ struct KindCard: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 14).fill(selected ? T.hair : (hover ? T.field : .clear)))
+            .background(RoundedRectangle(cornerRadius: 14).fill(selected ? T.hair : (hover ? T.hair.opacity(0.6) : .clear)))
             .overlay(RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(selected ? T.acc : T.hair, lineWidth: selected ? 1.5 : 1))
             .contentShape(RoundedRectangle(cornerRadius: 14))
@@ -1479,10 +1547,10 @@ struct AddRow: View {
             }
             .foregroundStyle(hover ? T.t1 : T.t2)
             .frame(maxWidth: .infinity).frame(height: 46)
-            .background(RoundedRectangle(cornerRadius: 12).fill(hover ? T.hair : T.field))
-            .overlay(RoundedRectangle(cornerRadius: 12)
+            .background(RoundedRectangle(cornerRadius: 14).fill(hover ? T.hair : T.field))
+            .overlay(RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(T.t4, style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
-            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain).focusEffectDisabled()
         .onHover { hover = $0 }
@@ -1495,6 +1563,8 @@ struct OptionRow: View {
     var kp: CGFloat = 1
     let pct: Double
     var pool: Bool = false
+    var cap: Double = 100                // 概率拨轮的上限(别的钉住的占了多少就少多少)
+    var onDial: (Double) -> Void = { _ in }
     var othersTotal: Double = 0          // 其他选项的权重合计,拖动时用来反算
     var focus: FocusState<UUID?>.Binding
     let onCycleColor: () -> Void
@@ -1517,7 +1587,16 @@ struct OptionRow: View {
         }
         return pct / 100
     }
-    var readout: String { pool ? "剩 \(Int(option.weight))" : fmtPct(pct) }
+    var readout: String {
+        if pool { return "剩 \(Int(option.weight))" }
+        return fmtPct(option.pinned == true ? option.weight : pct)   // 钉住的显示你拨的那个数
+    }
+    /// 钉住的数字深色,自动分配的浅色;没有任何钉子时都用中灰
+    var readoutColor: Color {
+        if dragging { return T.t1 }
+        guard let p = option.pinned else { return T.t2 }
+        return p ? T.t1 : T.t3
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10 * kp) {
@@ -1533,7 +1612,7 @@ struct OptionRow: View {
                     .textFieldStyle(.plain).font(.system(size: 14.5 * kp, weight: .medium))
                     .foregroundStyle(T.t1)
                     .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 7)
+                    .background(RoundedRectangle(cornerRadius: 8)
                         .fill(nameHover || focus.wrappedValue == option.id ? T.field : .clear))
                     .padding(.horizontal, -7)
                     .onHover { nameHover = $0 }
@@ -1542,7 +1621,7 @@ struct OptionRow: View {
             // 右边只留一个读数,作为这一行的「答案」
             Text(readout)
                 .font(.system(size: 14 * kp, weight: .medium).monospacedDigit())
-                .foregroundStyle(dragging ? T.t1 : T.t2)
+                .foregroundStyle(readoutColor)
                 .frame(width: 50 * kp, alignment: .trailing)
                 .padding(.top, 4 * kp)
                 .contentTransition(.numericText())
@@ -1608,7 +1687,7 @@ struct OptionRow: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
                     if !dragging {
-                        dialStart = pool ? option.weight : min(95, pct.rounded())
+                        dialStart = pool ? option.weight : min(dialMax, (option.pinned == true ? option.weight : pct).rounded())
                         dialLive = dialStart
                         lastTick = Int(dialStart)
                         withAnimation(.easeOut(duration: 0.15)) { dragging = true }
@@ -1630,17 +1709,14 @@ struct OptionRow: View {
     }
 
     static let tickGap: CGFloat = 11        // 一格多宽:疏朗一点
-    var dialMax: Double { pool ? 99 : 95 }
+    var dialMax: Double { pool ? 99 : max(0, cap.rounded(.down)) }
 
     /// 把拨到的整数写回去:奖池 = 个数;概率 = 让它正好占这个百分比
     func apply(_ n: Double) {
         if pool {
             if n != option.weight || option.initial != n { option.weight = n; option.initial = n; onWeightEdit() }
         } else {
-            let ff = n / 100
-            var nw = othersTotal > 0 ? ff * othersTotal / (1 - ff) : (ff > 0 ? 10 : 0)
-            nw = (nw * 100).rounded() / 100
-            if nw != option.weight { option.weight = nw; onWeightEdit() }
+            onDial(n)                    // 钉在 n%,其余没钉的自动补齐
         }
     }
 
@@ -1673,11 +1749,6 @@ struct LotteryApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandMenu("样式") {
-                Button("切换返回键位置") {
-                    let d = UserDefaults.standard
-                    d.set(d.integer(forKey: "backStyle") == 0 ? 1 : 0, forKey: "backStyle")
-                }
-                .keyboardShortcut("l", modifiers: .command)
                 Button("液态玻璃 开/关") {
                     let d = UserDefaults.standard
                     d.set(!d.bool(forKey: "glassTheme"), forKey: "glassTheme")
