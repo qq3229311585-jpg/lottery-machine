@@ -189,6 +189,8 @@ final class Store: ObservableObject {
                 Option(name: "谢谢参与", weight: 50, colorIndex: 3),
             ])]
         }
+        // 启动时清掉上次留下的空选项
+        plans = plans.map { var p = $0; p.options = p.options.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }; return p }
         if let s = ud.string(forKey: "lastPlan"), let id = UUID(uuidString: s), plans.contains(where: { $0.id == id }) {
             lastUsedID = id
         } else {
@@ -204,7 +206,15 @@ final class Store: ObservableObject {
     // —— 方案 ——
     func plan(_ id: UUID?) -> Plan? { plans.first { $0.id == id } }
 
+    /// 清掉当前方案里没写名字的选项(加了又没填就走掉的那种)
+    func pruneEmpty() {
+        guard let i = plans.firstIndex(where: { $0.id == currentID }) else { return }
+        let kept = plans[i].options.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+        if kept.count != plans[i].options.count { plans[i].options = kept }
+    }
+
     func open(_ id: UUID) {
+        pruneEmpty()
         currentID = id
         lastUsedID = id
         history = []
@@ -1170,6 +1180,9 @@ struct ContentView: View {
 
     func goHome() {
         guard !onHome, phase != .spinning, phase != .rewinding, !motion.isSpinning else { return }
+        focused = nil
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        withAnimation(.easeOut(duration: 0.2)) { store.pruneEmpty() }
         withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { onHome = true }
     }
 
@@ -1493,12 +1506,12 @@ struct OptionRow: View {
     @State private var barHover = false
     @State private var dragging = false
     @State private var lastTick = -1
-    static let poolMax = 20.0            // 奖池拨轮的量程:0~20 个
+    @State private var dialStart: Double = 0
+    @State private var dialLive: Double = 0
 
     /// 条的填充比例
     var fill: Double {
         if pool {
-            if dragging { return option.weight / OptionRow.poolMax }
             let ini = option.initial ?? option.weight
             return ini > 0 ? option.weight / ini : 0
         }
@@ -1552,63 +1565,83 @@ struct OptionRow: View {
         .animation(.easeOut(duration: 0.15), value: rowHover)
     }
 
-    /// 拨轮:鼠标移上去浮出刻度(疏朗的 20 格,每 5 格一根长的),拖动一格一格吸附,跨刻度重震
+    /// 拨轮(iPhone 那种):按下后比例条变成一把刻度尺,中间指针不动,尺子跟着手指左右走,
+    /// 每过一格「咔哒」一下。往左拖数值变大,往右拖变小。
     var dial: some View {
         GeometryReader { g in
-            let active = barHover || dragging
-            let thick: CGFloat = active ? 6 : 3
             let w = g.size.width
+            let thick: CGFloat = barHover ? 6 : 3
             ZStack(alignment: .leading) {
-                Canvas { ctx, size in
-                    for i in 0...20 {
-                        let x = size.width * CGFloat(i) / 20
-                        let major = i % 5 == 0
-                        let h: CGFloat = major ? 14 : 8
-                        let r = CGRect(x: x - 0.75, y: (size.height - h) / 2, width: 1.5, height: h)
-                        ctx.fill(Path(roundedRect: r, cornerRadius: 0.75), with: .color(major ? T.t3 : T.t4))
-                    }
-                }
-                .opacity(active ? 1 : 0)
-                Capsule().fill(T.hair).frame(height: thick)
-                Capsule().fill(option.color.opacity(0.9))
-                    .frame(width: max(fill > 0 ? thick : 0, w * fill), height: thick)
-                // 指针:拖的时候在填充末端立一根竖线,像拨轮中间那根
                 if dragging {
+                    let live = dialLive
+                    let maxV = dialMax
+                    Canvas { ctx, size in
+                        let cx = size.width / 2
+                        let lo = max(0, Int(floor(live - Double(cx / OptionRow.tickGap))) - 1)
+                        let hi = min(Int(maxV), Int(ceil(live + Double(cx / OptionRow.tickGap))) + 1)
+                        if lo <= hi {
+                            for k in lo...hi {
+                                let x = cx + CGFloat(Double(k) - live) * OptionRow.tickGap
+                                let major = k % 5 == 0
+                                let h: CGFloat = major ? 14 : 7
+                                let r = CGRect(x: x - 0.75, y: (size.height - h) / 2, width: 1.5, height: h)
+                                ctx.fill(Path(roundedRect: r, cornerRadius: 0.75), with: .color(major ? T.t2 : T.t4))
+                            }
+                        }
+                    }
+                    .mask(LinearGradient(stops: [
+                        .init(color: .clear, location: 0), .init(color: .black, location: 0.28),
+                        .init(color: .black, location: 0.72), .init(color: .clear, location: 1),
+                    ], startPoint: .leading, endPoint: .trailing))
+                    // 固定在正中间的指针
                     Capsule().fill(option.color)
-                        .frame(width: 3, height: 18)
-                        .offset(x: max(0, w * fill - 1.5))
-                        .transition(.opacity)
+                        .frame(width: 3, height: 20)
+                        .offset(x: w / 2 - 1.5)
+                } else {
+                    Capsule().fill(T.hair).frame(height: thick)
+                    Capsule().fill(option.color.opacity(0.9))
+                        .frame(width: max(fill > 0 ? thick : 0, w * fill), height: thick)
                 }
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    dragging = true
-                    let f = min(1, max(0, v.location.x / max(w, 1)))
-                    if pool {
-                        let n = (f * OptionRow.poolMax).rounded()
-                        if Int(n) != lastTick { lastTick = Int(n); thump() }
-                        if n != option.weight || option.initial != n {
-                            option.weight = n; option.initial = n; onWeightEdit()
-                        }
-                    } else {
-                        let p = min(95, (f * 100).rounded())          // 1% 一格
-                        let tick = Int(p) / 5                           // 每 5% 一根刻度
-                        if tick != lastTick { if lastTick >= 0 { thump() }; lastTick = tick }
-                        let ff = p / 100
-                        var nw = othersTotal > 0 ? ff * othersTotal / (1 - ff) : (ff > 0 ? 10 : 0)
-                        nw = (nw * 100).rounded() / 100
-                        if nw != option.weight { option.weight = nw; onWeightEdit() }
+                    if !dragging {
+                        dialStart = pool ? option.weight : min(95, pct.rounded())
+                        dialLive = dialStart
+                        lastTick = Int(dialStart)
+                        withAnimation(.easeOut(duration: 0.15)) { dragging = true }
                     }
+                    // 尺子跟着手走:往左拖 = 数值变大
+                    dialLive = min(dialMax, max(0, dialStart - Double(v.translation.width / OptionRow.tickGap)))
+                    let n = Int(dialLive.rounded())
+                    if n != lastTick { lastTick = n; thump(); apply(Double(n)) }
                 }
-                .onEnded { _ in dragging = false; lastTick = -1 })
+                .onEnded { _ in
+                    withAnimation(.easeOut(duration: 0.2)) { dragging = false }
+                    lastTick = -1
+                })
             .onHover { barHover = $0 }
-            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: active)
-            .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.85), value: fill)
+            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: thick)
         }
         .frame(height: 20)
-        .help(pool ? "左右拖动设置放几个" : "左右拖动调整概率")
+        .help(pool ? "按住左右拖,像拨轮一样设置放几个" : "按住左右拖,像拨轮一样调概率")
+    }
+
+    static let tickGap: CGFloat = 11        // 一格多宽:疏朗一点
+    var dialMax: Double { pool ? 99 : 95 }
+
+    /// 把拨到的整数写回去:奖池 = 个数;概率 = 让它正好占这个百分比
+    func apply(_ n: Double) {
+        if pool {
+            if n != option.weight || option.initial != n { option.weight = n; option.initial = n; onWeightEdit() }
+        } else {
+            let ff = n / 100
+            var nw = othersTotal > 0 ? ff * othersTotal / (1 - ff) : (ff > 0 ? 10 : 0)
+            nw = (nw * 100).rounded() / 100
+            if nw != option.weight { option.weight = nw; onWeightEdit() }
+        }
     }
 
     func endEditing() {
