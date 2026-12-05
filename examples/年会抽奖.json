@@ -1,0 +1,12 @@
+{
+  "format": "lottery-machine",
+  "version": 1,
+  "name": "年会抽奖",
+  "type": "pool",
+  "options": [
+    { "name": "一等奖 · 耳机", "count": 1 },
+    { "name": "二等奖 · 键盘", "count": 3 },
+    { "name": "三等奖 · 保温杯", "count": 10 },
+    { "name": "谢谢参与", "count": 30 }
+  ]
+}

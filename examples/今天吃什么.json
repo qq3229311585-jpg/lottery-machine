@@ -1,0 +1,14 @@
+{
+  "format": "lottery-machine",
+  "version": 1,
+  "name": "今天吃什么",
+  "type": "probability",
+  "options": [
+    { "name": "西红柿鸡蛋盖浇饭", "price": 10, "category": "盖浇饭" },
+    { "name": "糖醋里脊盖浇饭", "price": 13, "category": "盖浇饭" },
+    { "name": "炒面", "price": "12-13", "category": "面和饭" },
+    { "name": "蛋炒饭", "price": 9.7, "category": "面和饭" },
+    { "name": "饺子", "price": "7-11", "category": "饺子包子饼" },
+    { "name": "鸡火锅", "category": "其他" }
+  ]
+}

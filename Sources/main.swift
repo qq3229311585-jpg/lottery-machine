@@ -249,49 +249,92 @@ final class Store: ObservableObject {
         plans[i].name = n.isEmpty ? "未命名" : n
     }
 
-    /// 支持三种 JSON:
-    /// [{"name":..,"price":..,"category":..,"weight":..}] / ["选项A","选项B"] / {"分类":["选项",...]}
+    /// 导入 JSON。标准格式见仓库 docs/导入格式.md:
+    /// {"format":"lottery-machine","version":1,"name":"今天吃什么","type":"probability"|"pool",
+    ///  "options":[{"name":"炒饭","weight":10,"count":3,"price":10,"category":"面和饭"}]}
+    /// 另外兼容三种简写:[{...}] / ["选项A","选项B"] / {"分类":["选项",...]}
     @discardableResult
     func importJSON(_ url: URL) -> Bool {
         guard let d = try? Data(contentsOf: url), let j = try? JSONSerialization.jsonObject(with: d) else { return false }
         func str(_ v: Any?) -> String? {
             switch v {
-            case let s as String: return s
+            case let s as String:
+                let t = s.trimmingCharacters(in: .whitespaces)
+                return t.isEmpty ? nil : t
             case let n as NSNumber:
                 let x = n.doubleValue
                 return x == x.rounded() ? String(Int(x)) : String(x)
             default: return nil
             }
         }
-        var items: [(String, String?, String?, Double)] = []
-        func take(_ v: Any, cat: String?) {
-            if let s = v as? String { items.append((s, nil, cat, 10)) }
-            else if let o = v as? [String: Any], let n = str(o["name"] ?? o["title"]) {
-                let w = (o["weight"] as? NSNumber)?.doubleValue ?? 10
-                items.append((n, str(o["price"]), str(o["category"]) ?? cat, w))
-            }
+        func num(_ v: Any?) -> Double? {
+            if let n = v as? NSNumber { return n.doubleValue }
+            if let s = v as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
+            return nil
         }
-        if let arr = j as? [Any] { arr.forEach { take($0, cat: nil) } }
-        else if let dict = j as? [String: Any] {
+        var planName = url.deletingPathExtension().lastPathComponent
+        var pool = false
+        // (名字, 价格, 分类, 权重或个数, 是否写了权重)
+        var items: [(String, String?, String?, Double?)] = []
+        func take(_ v: Any, cat: String?) {
+            if let s = str(v) { items.append((s, nil, cat, nil)); return }
+            guard let o = v as? [String: Any], let n = str(o["name"] ?? o["title"]) else { return }
+            let w = pool ? num(o["count"] ?? o["weight"]) : num(o["weight"] ?? o["count"])
+            items.append((n, str(o["price"]), str(o["category"]) ?? cat, w))
+        }
+        if let obj = j as? [String: Any], let opts = obj["options"] as? [Any] {
+            // 标准格式
+            if let n = str(obj["name"]) { planName = n }
+            pool = (str(obj["type"]) ?? "").lowercased() == "pool"
+            opts.forEach { take($0, cat: nil) }
+        } else if let arr = j as? [Any] {
+            arr.forEach { take($0, cat: nil) }
+        } else if let dict = j as? [String: Any] {
             for (k, v) in dict { (v as? [Any])?.forEach { take($0, cat: k) } }
         }
         guard !items.isEmpty else { return false }
-        let opts = items.enumerated().map { i, x in
-            Option(name: x.0, weight: x.3, colorIndex: i, price: x.1, category: x.2)
+        let opts = items.enumerated().map { i, x -> Option in
+            if pool {
+                let c = max(0, (x.3 ?? 1).rounded())
+                return Option(name: x.0, weight: c, colorIndex: i, price: x.1, category: x.2, initial: c)
+            }
+            return Option(name: x.0, weight: max(0, x.3 ?? 10), colorIndex: i, price: x.1, category: x.2)
         }
-        plans.append(Plan(name: url.deletingPathExtension().lastPathComponent, options: opts))
+        var p = Plan(name: planName, options: opts)
+        if pool { p.kind = "pool" }
+        else {
+            // 没写权重或全一样 = 平均分配;写了不一样的 = 自定义
+            p.weightMode = Set(opts.map(\.weight)).count <= 1 ? WeightMode.equal.rawValue : WeightMode.custom.rawValue
+        }
+        plans.append(p)
         return true
     }
 
+    /// 导出成标准格式
     func exportJSON(_ id: UUID, to url: URL) {
         guard let p = plan(id) else { return }
-        let arr: [[String: Any]] = p.options.map { o in
-            var d: [String: Any] = ["name": o.name, "weight": o.weight]
-            if let c = o.category { d["category"] = c }
-            d["price"] = o.price ?? NSNull()
-            return d
+        let pool = p.kind == "pool"
+        func priceValue(_ s: String?) -> Any? {
+            guard let s else { return nil }
+            if let x = Double(s) { return x == x.rounded() ? Int(x) as Any : x as Any }
+            return s
         }
-        if let data = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys]) {
+        let opts: [[String: Any]] = p.options
+            .filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { o in
+                var d: [String: Any] = ["name": o.name]
+                let n = pool ? (o.initial ?? o.weight) : o.weight
+                d[pool ? "count" : "weight"] = n == n.rounded() ? Int(n) as Any : n as Any
+                if let pr = priceValue(o.price) { d["price"] = pr }
+                if let c = o.category { d["category"] = c }
+                return d
+            }
+        let root: [String: Any] = [
+            "format": "lottery-machine", "version": 1,
+            "name": p.name, "type": pool ? "pool" : "probability",
+            "options": opts,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
             try? data.write(to: url)
         }
     }
@@ -1229,7 +1272,11 @@ struct ContentView: View {
             for pr in providers {
                 _ = pr.loadObject(ofClass: URL.self) { url, _ in
                     guard let url, url.pathExtension.lowercased() == "json" else { return }
-                    DispatchQueue.main.async { withAnimation { _ = store.importJSON(url) } }
+                    DispatchQueue.main.async {
+                        var ok = false
+                        withAnimation { ok = store.importJSON(url) }
+                        if !ok { importFailed(url) }
+                    }
                 }
             }
             return true
@@ -1283,12 +1330,23 @@ struct ContentView: View {
         if sp.runModal() == .OK, let url = sp.url { store.exportJSON(p.id, to: url) }
     }
 
+    func importFailed(_ url: URL) {
+        let a = NSAlert()
+        a.messageText = "「\(url.lastPathComponent)」导入不了"
+        a.informativeText = "里面没找到能用的选项。格式参考仓库里的 docs/导入格式.md。"
+        a.runModal()
+    }
+
     func pickJSON() {
         let op = NSOpenPanel()
         op.allowedContentTypes = [.json]
         op.allowsMultipleSelection = true
         if op.runModal() == .OK {
-            withAnimation { for u in op.urls { store.importJSON(u) } }
+            for u in op.urls {
+                var ok = false
+                withAnimation { ok = store.importJSON(u) }
+                if !ok { importFailed(u) }
+            }
             if !onHome { withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { onHome = true } }
         }
     }

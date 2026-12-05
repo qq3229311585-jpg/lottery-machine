@@ -1,0 +1,11 @@
+{
+  "format": "lottery-machine",
+  "version": 1,
+  "name": "周末去哪",
+  "type": "probability",
+  "options": [
+    { "name": "爬山", "weight": 50 },
+    { "name": "看电影", "weight": 30 },
+    { "name": "在家躺着", "weight": 20 }
+  ]
+}
